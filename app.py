@@ -10,6 +10,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 import agent
+import llm_planner
 from memory_store import DATA_DIR, MemoryStore
 
 load_dotenv()
@@ -289,11 +290,18 @@ def render_brand_kit(scraped):
             st.caption("Fonts: " + ", ".join(f"{role}: {name}" for role, name in fonts.items()))
 
 
-def run_round(memory, user_id, channel, brief, name, use_memory=True):
-    """One full agent loop: recall -> plan -> simulate -> learn. Returns the saved campaign."""
+def run_round(memory, user_id, channel, brief, name, use_memory=True, brand=None,
+              plan_=None, context=None):
+    """One full agent loop: recall -> plan (LLM over Mem0) -> simulate -> learn.
+    Pass plan_/context to run a plan that was already generated and shown,
+    so the user tests exactly the variants they saw. Returns the saved campaign."""
     round_no = len([c for c in campaigns_for(user_id) if c["channel"] == channel]) + 1
-    context = agent.recall(memory, channel, brief)
-    p = agent.plan(memory, channel, use_memory, round_no)
+    if context is None:
+        context = agent.recall(memory, channel, brief)
+    if plan_ is None:
+        plan_ = agent.plan_with_llm(memory, channel, use_memory, round_no,
+                                    brief=brief, brand=brand, context=context)
+    p = plan_
     results = {k: agent.simulate(channel, p[k], f"{user_id}-{channel}-{round_no}-{k}") for k in ("A", "B")}
     outcome = agent.learn(memory, channel, p, results, name)
     primary = agent.CHANNELS[channel]["primary"]
@@ -303,10 +311,28 @@ def run_round(memory, user_id, channel, brief, name, use_memory=True):
         "winner": outcome["winner"], "lift": outcome["lift"], "learning": outcome["learning"],
         "primary": primary, "winner_score": results[outcome["winner"]][primary],
         "memories_used": len(context["learnings"]), "use_memory": use_memory,
+        "planner": p.get("planner", "rules"), "model": p.get("model"),
         "created_at": datetime.now().isoformat(timespec="seconds"),
     }
     save_campaign(c)
     return c, context
+
+
+def planner_label(p):
+    if p.get("planner") == "llm":
+        return f"🤖 Planned by {p.get('model', 'LLM')} from Mem0 memories"
+    return "⚙️ Rule-based plan" + (f" · {p['fallback_reason']}" if p.get("fallback_reason") else "")
+
+
+def render_decisions(p):
+    """What the LLM kept / dropped / changed, each with the memory it rests on."""
+    decisions = p.get("decisions") or []
+    if not decisions:
+        return
+    st.markdown("**Per-dimension decisions (from memory):**")
+    for d in decisions:
+        tag = "🧪" if d["dimension"] == p["tested_dimension"] else "✅"
+        st.markdown(f"- {tag} **{d['dimension']}** = `{d['choice']}` — {d['basis']}")
 
 
 # ---------------- sidebar ----------------
@@ -318,6 +344,11 @@ with st.sidebar:
     st.markdown(f"**Memory backend:** {memory.backend}")
     if memory.last_error:
         st.warning(memory.last_error)
+    if llm_planner.available():
+        st.markdown(f"**Campaign planner:** {llm_planner.model_name()} (LLM over Mem0)")
+    else:
+        st.markdown("**Campaign planner:** rule-based (set `GEMINI_API_KEY` or "
+                    "`ANTHROPIC_API_KEY` for the LLM)")
     page = st.radio("Go to", ["Dashboard", "New campaign", "Onboarding", "Memory"])
     st.divider()
     if st.button("Reset this business", type="secondary"):
@@ -373,18 +404,21 @@ elif page == "New campaign":
     name = st.text_input("Campaign name", value=f"{channel.title()} #{n}: {brief}")
 
     if st.button("1 · Recall memory & generate A/B variants", type="primary"):
-        context = agent.recall(memory, channel, brief)
+        with st.spinner("Recalling Mem0 memories and planning the campaign..."):
+            context = agent.recall(memory, channel, brief)
+            p = agent.plan_with_llm(memory, channel, use_memory, n, brief=brief,
+                                    brand=profile, context=context)
         st.session_state.draft = {
             "context": context, "channel": channel, "brief": brief, "name": name,
-            "use_memory": use_memory,
-            "plan": agent.plan(memory, channel, use_memory, n),
-            "llm_context": agent.build_llm_context(context, brief, channel),
+            "use_memory": use_memory, "plan": p,
+            "llm_prompt": agent.build_llm_prompt(context, brief, channel, profile, n),
         }
         st.session_state.pop("last_result", None)
 
     draft = st.session_state.get("draft")
     if draft and draft["channel"] == channel:
         ctx = draft["context"]
+        p = draft["plan"]
         with st.expander(f"🧠 Recalled from memory: {len(ctx['learnings'])} learnings, "
                          f"{len(ctx['brand'])} brand facts", expanded=True):
             if draft["use_memory"]:
@@ -394,21 +428,26 @@ elif page == "New campaign":
                     st.caption("No learnings yet. This is the first test on this channel.")
             else:
                 st.caption("Memory is OFF, so the agent ignores past learnings.")
-            st.markdown("**Context that will be re-fed to the LLM (future):**")
-            st.code(draft["llm_context"], language="text")
+            if p.get("planner") == "llm":
+                st.markdown("**Prompt the LLM planned from (Mem0 output included):**")
+            else:
+                st.markdown("**Prompt the LLM would plan from (Mem0 output included):**")
+            st.code(draft["llm_prompt"], language="text")
 
-        p = draft["plan"]
+        st.caption(planner_label(p))
         st.info(f"**Agent reasoning:** {p['reason']}")
+        render_decisions(p)
         va, vb = st.columns(2)
         for col, key in ((va, "A"), (vb, "B")):
             with col, st.container(border=True):
                 st.subheader(f"Variant {key}" + (" · champion" if key == "A" else " · challenger"))
-                st.markdown(agent.render_copy(channel, p[key], draft["brief"], brand_name))
+                st.markdown(agent.copy_for(channel, p, key, draft["brief"], brand_name))
                 st.caption(" · ".join(
                     f"**{k}={v}**" if k == p["tested_dimension"] else f"{k}={v}" for k, v in p[key].items()))
 
         if st.button("2 · Run A/B test (simulated audience) & write learning to memory"):
-            c, _ = run_round(memory, user_id, channel, draft["brief"], draft["name"], draft["use_memory"])
+            c, _ = run_round(memory, user_id, channel, draft["brief"], draft["name"], draft["use_memory"],
+                             brand=profile, plan_=p, context=ctx)
             st.session_state.last_result = c
             st.session_state.pop("draft", None)
             st.rerun()
@@ -465,9 +504,12 @@ else:
         auto_n = d2.number_input("Rounds", 1, 10, 5)
         auto_brief = d3.text_input("Brief", "Fall pumpkin spice cold brew launch", key="auto_brief")
         if d4.button("Run rounds", type="primary"):
-            for _ in range(int(auto_n)):
+            status = st.empty()
+            for i in range(int(auto_n)):
                 k = len([c for c in campaigns_for(user_id) if c["channel"] == auto_ch]) + 1
-                run_round(memory, user_id, auto_ch, auto_brief, f"{auto_ch.title()} #{k}")
+                status.markdown(f"🧠 Round {i + 1}/{int(auto_n)}: recalling Mem0 and planning "
+                                f"{auto_ch.title()} #{k}...")
+                run_round(memory, user_id, auto_ch, auto_brief, f"{auto_ch.title()} #{k}", brand=profile)
             st.rerun()
 
     if not camps:
@@ -509,6 +551,13 @@ else:
                            f"{c['memories_used']} memories used")
                 st.metric(f"Winner {c['winner']} {c['primary']}", fmt(c["primary"], c["winner_score"]),
                           f"+{c['lift']:.0%} vs loser")
+                with st.expander("Why the agent built it this way"):
+                    st.caption(planner_label(c["plan"]))
+                    st.markdown(c["plan"].get("reason", ""))
+                    render_decisions(c["plan"])
+                    if c["plan"].get("copy"):
+                        st.markdown(f"**Winning copy (Variant {c['winner']}):**")
+                        st.markdown(c["plan"]["copy"][c["winner"]])
 
         st.subheader("Memory ON vs OFF")
         st.caption("Same simulated audience. Without memory the agent keeps restarting from generic "
